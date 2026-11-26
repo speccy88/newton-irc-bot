@@ -39,3 +39,13 @@ sync.log
 __pycache__/
 venv/
 .muse-github-snapshot-sync.json
+
+# Runtime sidecars, private progress and per-install state.
+*.db-wal
+*.db-shm
+newton_bot.lock
+outbox.jsonl.sending
+brain_proactive.jsonl
+cooldowns.json
+proactive_state.json
+soul/LESSONS.md

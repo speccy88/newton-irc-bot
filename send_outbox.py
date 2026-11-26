@@ -1,31 +1,33 @@
 #!/usr/bin/env python3
-"""Queue a directed message for Newton to send as himself (no --once).
+"""Queue a directed message in the persistent bot's local SQLite outbox."""
+import argparse
+from contextlib import closing
 
-Usage: python3 send_outbox.py <server> <channel> <message>
+import newton_bot
+import newton_db
 
-Appends {"server","channel","text"} to outbox.jsonl. The persistent bot
-picks it up within ~10s and sends it through its own connection
-(rate-limited, logged as outbound) — so the message goes out as Newton
-with no nick collision.
 
-Only use while the persistent bot is running. NEVER run --once
-concurrently with the persistent bot: the one-shot connection collides
-on the nick (Newton_) and its posts get echoed back as fake inbound.
-For stopping the bot, use stop_bot.sh (SIGTERM -> clean QUIT).
-"""
-import json
-import os
-import sys
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", default=f"{newton_bot.BASE}/config.json")
+    parser.add_argument("server")
+    parser.add_argument("channel")
+    parser.add_argument("message", nargs="+")
+    args = parser.parse_args()
+    try:
+        config = newton_bot.load_config(args.config)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    server = config["servers"].get(args.server)
+    if not server or args.channel not in server["channels"]:
+        parser.error("server and channel must match the bot configuration")
+    text = newton_bot.clean_privmsg(args.channel, " ".join(args.message))
+    if not text:
+        parser.error("message is empty after normalization")
+    with closing(newton_db.connect()) as conn:
+        queued = newton_db.enqueue_outbox(conn, args.server, args.channel, text)
+    print(f"{'Queued' if queued else 'Already queued'} for {args.server} {args.channel}")
 
-BASE = os.path.dirname(os.path.abspath(__file__))
-OUTBOX = os.path.join(BASE, "outbox.jsonl")
 
-if len(sys.argv) < 4:
-    print("usage: send_outbox.py <server> <channel> <message>")
-    sys.exit(2)
-
-entry = {"server": sys.argv[1], "channel": sys.argv[2],
-         "text": " ".join(sys.argv[3:])}
-with open(OUTBOX, "a") as f:
-    f.write(json.dumps(entry) + "\n")
-print(f"queued for {entry['server']} {entry['channel']}: {entry['text'][:80]}")
+if __name__ == "__main__":
+    main()

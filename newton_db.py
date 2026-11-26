@@ -51,12 +51,14 @@ No single signal can max the score alone (except a kick/ban combined with
 heavy swearing); the score is a clamped weighted sum.
 """
 import re
+import time
+from pathlib import Path
 import sqlite3
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 QUEBEC = ZoneInfo("America/Toronto")
-DB_PATH_DEFAULT = "/home/hatch/workspace/newton-irc/newton.db"
+DB_PATH_DEFAULT = Path(__file__).resolve().with_name("newton.db")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS messages (
@@ -71,6 +73,10 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_server_channel_ts
     ON messages (server, channel, ts_utc);
+CREATE INDEX IF NOT EXISTS idx_messages_channel_latest
+    ON messages (server, channel, id DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_channel_outbound
+    ON messages (server, channel, id DESC) WHERE direction = 'outbound';
 CREATE TABLE IF NOT EXISTS conversations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     server TEXT NOT NULL,
@@ -113,6 +119,19 @@ CREATE TABLE IF NOT EXISTS interactions (
 );
 CREATE INDEX IF NOT EXISTS idx_interactions_pending
     ON interactions (status, server, channel);
+CREATE INDEX IF NOT EXISTS idx_pending_oldest
+    ON interactions (id) WHERE status = 'pending';
+CREATE TABLE IF NOT EXISTS outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    server TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    text TEXT NOT NULL,
+    proactive INTEGER NOT NULL DEFAULT 0,
+    queued_at REAL NOT NULL,
+    UNIQUE (server, channel, text)
+);
+CREATE INDEX IF NOT EXISTS idx_outbox_server ON outbox (server, id);
+CREATE INDEX IF NOT EXISTS idx_outbox_age ON outbox (queued_at);
 """
 
 PROFANITY = [
@@ -138,16 +157,41 @@ def now_pair():
 
 
 def connect(db_path=DB_PATH_DEFAULT):
-    conn = sqlite3.connect(db_path)
-    conn.executescript(SCHEMA)
-    # Interaction notes live in NOTES_SCHEMA (defined below SCHEMA);
-    # apply it here too so every connect guarantees the table exists.
+    conn = sqlite3.connect(db_path, timeout=5)
     try:
+        conn.execute("PRAGMA journal_mode=WAL").fetchone()
+        conn.executescript(SCHEMA)
         conn.executescript(NOTES_SCHEMA)
-    except NameError:
-        pass
-    conn.commit()
-    return conn
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+def enqueue_outbox(conn, server, channel, text, proactive=False):
+    with conn:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO outbox (server, channel, text, proactive, queued_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (server, channel, text, int(proactive), time.time()),
+        )
+        return cur.rowcount == 1
+
+
+def consume_outbox(conn, oid):
+    with conn:
+        return conn.execute("DELETE FROM outbox WHERE id = ?", (oid,)).rowcount == 1
+
+
+def ready_outbox(conn, server, cutoff):
+    # Avoid acquiring a write lock on the common empty poll.
+    if conn.execute("SELECT 1 FROM outbox WHERE queued_at <= ? LIMIT 1", (cutoff,)).fetchone():
+        with conn:
+            conn.execute("DELETE FROM outbox WHERE queued_at <= ?", (cutoff,))
+    return conn.execute(
+        "SELECT id, channel, text, proactive, queued_at FROM outbox"
+        " WHERE server = ? ORDER BY id", (server,),
+    ).fetchall()
 
 
 def log_message(conn, server, channel, sender, direction, text):
@@ -283,7 +327,7 @@ def open_conversation(conn, server, channel, started_utc=None, started_qc=None):
     return cur.lastrowid
 
 
-def refresh_conversation_counts(conn, conv_id):
+def refresh_conversation_counts(conn, conv_id, *, commit=True):
     row = conn.execute(
         "SELECT server, channel, started_utc, ended_utc FROM conversations WHERE id = ?",
         (conv_id,),
@@ -291,33 +335,37 @@ def refresh_conversation_counts(conn, conv_id):
     if not row:
         return
     server, channel, started, ended = row
-    msgs = conn.execute(
-        "SELECT sender FROM messages WHERE server = ? AND channel = ?"
+    count, participants = conn.execute(
+        "SELECT COUNT(*), COUNT(DISTINCT sender) FROM messages WHERE server = ? AND channel = ?"
         " AND ts_utc >= ? AND (? IS NULL OR ts_utc <= ?)",
         (server, channel, started, ended, ended),
-    ).fetchall()
+    ).fetchone()
     conn.execute(
         "UPDATE conversations SET message_count = ?, participant_count = ? WHERE id = ?",
-        (len(msgs), len({m[0] for m in msgs}), conv_id),
+        (count, participants, conv_id),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 def finish_conversation(conn, conv_id):
     """Close a conversation: set end time, counts, chaos rating + evaluation."""
     ts_utc, ts_qc = now_pair()
-    conn.execute(
-        "UPDATE conversations SET ended_utc = ?, ended_quebec = ? WHERE id = ? AND ended_utc IS NULL",
-        (ts_utc, ts_qc, conv_id),
-    )
-    conn.commit()
-    refresh_conversation_counts(conn, conv_id)
-    rating, evaluation = score_conversation(conn, conv_id)
-    conn.execute(
-        "UPDATE conversations SET chaos_rating = ?, evaluation = ? WHERE id = ?",
-        (rating, evaluation, conv_id),
-    )
-    conn.commit()
+    with conn:
+        cur = conn.execute(
+            "UPDATE conversations SET ended_utc = ?, ended_quebec = ?"
+            " WHERE id = ? AND ended_utc IS NULL", (ts_utc, ts_qc, conv_id),
+        )
+        if cur.rowcount != 1:
+            row = conn.execute("SELECT chaos_rating, evaluation FROM conversations WHERE id = ?",
+                               (conv_id,)).fetchone()
+            return row or (None, None)
+        refresh_conversation_counts(conn, conv_id, commit=False)
+        rating, evaluation = score_conversation(conn, conv_id)
+        conn.execute(
+            "UPDATE conversations SET chaos_rating = ?, evaluation = ? WHERE id = ?",
+            (rating, evaluation, conv_id),
+        )
     return rating, evaluation
 
 
@@ -376,40 +424,40 @@ def queue_or_merge_interaction(conn, server, channel, trigger_msg_id,
     Returns the interaction id.
     """
     import json as _json
-    existing = conn.execute(
-        "SELECT id FROM interactions WHERE server = ? AND channel = ?"
-        " AND status = 'pending' ORDER BY id DESC LIMIT 1",
-        (server, channel),
-    ).fetchone()
-    context = _json.dumps(
-        get_channel_context(conn, server, channel, 15), ensure_ascii=False)
-    ts_utc, _ = now_pair()
-    if existing:
-        conn.execute(
-            "UPDATE interactions SET trigger_msg_id = ?, trigger_sender = ?,"
-            " trigger_text = ?, context_json = ? WHERE id = ?",
-            (trigger_msg_id, trigger_sender, trigger_text, context,
-             existing[0]),
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute(
+            "SELECT id FROM interactions WHERE server = ? AND channel = ?"
+            " AND status = 'pending' ORDER BY id DESC LIMIT 1",
+            (server, channel),
+        ).fetchone()
+        context = _json.dumps(
+            get_channel_context(conn, server, channel, 15), ensure_ascii=False)
+        ts_utc, _ = now_pair()
+        if existing:
+            conn.execute(
+                "UPDATE interactions SET trigger_msg_id = ?, trigger_sender = ?,"
+                " trigger_text = ?, context_json = ? WHERE id = ?",
+                (trigger_msg_id, trigger_sender, trigger_text, context,
+                 existing[0]),
+            )
+            return existing[0]
+        cur = conn.execute(
+            "INSERT INTO interactions (server, channel, trigger_msg_id,"
+            " trigger_sender, trigger_text, context_json, status, created_utc)"
+            " VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
+            (server, channel, trigger_msg_id, trigger_sender, trigger_text,
+             context, ts_utc),
         )
-        conn.commit()
-        return existing[0]
-    cur = conn.execute(
-        "INSERT INTO interactions (server, channel, trigger_msg_id,"
-        " trigger_sender, trigger_text, context_json, status, created_utc)"
-        " VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
-        (server, channel, trigger_msg_id, trigger_sender, trigger_text,
-         context, ts_utc),
-    )
-    conn.commit()
-    return cur.lastrowid
+        return cur.lastrowid
 
 
-def get_pending_interactions(conn):
+def get_pending_interactions(conn, limit=-1):
     """All pending interactions, oldest first, as dicts."""
     rows = conn.execute(
         "SELECT id, server, channel, trigger_msg_id, trigger_sender,"
         " trigger_text, context_json, created_utc FROM interactions"
-        " WHERE status = 'pending' ORDER BY id",
+        " WHERE status = 'pending' ORDER BY id LIMIT ?", (limit,),
     ).fetchall()
     return [
         {"id": r[0], "server": r[1], "channel": r[2],
@@ -490,7 +538,7 @@ def write_interaction_note(conn, server, channel, status, note,
                            trigger_msg_id=None, trigger_sender=None,
                            engagement=None, detection_risk=None,
                            reply_quality=None, heat=None, repeated=0,
-                           source="brain"):
+                           source="brain", *, commit=True):
     """Write one scored + noted interaction row. Returns the note id."""
     ts_utc, ts_qc = now_pair()
     cur = conn.execute(
@@ -503,8 +551,47 @@ def write_interaction_note(conn, server, channel, status, note,
          trigger_sender, status, engagement, detection_risk, reply_quality,
          heat, repeated, note, source, ts_utc, ts_qc),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     return cur.lastrowid
+
+
+def finalize_interaction(conn, interaction, note, *, reply=None, skip_reason=None, **scores):
+    """Persist a decision and its outbox entry together; never close a newer trigger."""
+    iid, trigger_id = interaction["id"], interaction["trigger_msg_id"]
+    server, channel = interaction["server"], interaction["channel"]
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current = conn.execute(
+            "SELECT 1 FROM interactions WHERE id = ? AND trigger_msg_id = ? AND status = 'pending'",
+            (iid, trigger_id),
+        ).fetchone()
+        if not current:
+            return "superseded", None
+        if reply:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO outbox (server, channel, text, queued_at) VALUES (?, ?, ?, ?)",
+                (server, channel, reply, time.time()),
+            )
+            if cur.rowcount != 1:
+                reply, skip_reason = None, "already queued"
+                scores["reply_quality"] = None
+                note = "Skipped: an identical reply is already queued."
+        status = "answered" if reply else "skipped"
+        conn.execute(
+            "UPDATE interactions SET status = ?, reply_text = ?, skip_reason = ?, decided_utc = ?"
+            " WHERE id = ?", (status, reply, skip_reason, now_pair()[0], iid),
+        )
+        conv = conn.execute(
+            "SELECT id FROM conversations WHERE server = ? AND channel = ? AND ended_utc IS NULL",
+            (server, channel),
+        ).fetchone()
+        nid = write_interaction_note(
+            conn, server, channel, status, note, interaction_id=iid,
+            conversation_id=conv[0] if conv else None, trigger_msg_id=trigger_id,
+            trigger_sender=interaction["trigger_sender"], commit=False, **scores,
+        )
+    return status, nid
 
 
 def get_notes(conn, limit=None):

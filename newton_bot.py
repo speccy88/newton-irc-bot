@@ -3,7 +3,7 @@
 
 The bot process is ONLY eyes and hands. It holds IRC connections, logs
 everything to newton.db, flags interactions into the interactions table,
-sends exactly what the brain wrote via outbox.jsonl. It NEVER
+sends exactly what the brain wrote via the SQLite outbox. It NEVER
 composes a reply itself: no canned lines, no templates. Cold
 proactive openers are DISABLED since 2026-10-26 (infiltration
 doctrine, PROACTIVE_ENABLED = False): the scheduler still scores
@@ -22,8 +22,8 @@ Architecture:
                  interactions queue, guards spend/caps, and calls the
                  LangChain tool-calling agent (newton_brain.run_agent), which
                  reasons over the thread and either writes a fresh reply
-                 to outbox.jsonl or marks the row skipped with a reason.
-  outbox.jsonl + send_outbox.py — the only path words take to IRC.
+                 to the outbox or marks the row skipped with a reason.
+  SQLite outbox + send_outbox.py — the only path words take to IRC.
                  Sends carry a random 8-45s human delay, never same-second.
 
 LESSONS FROM THE 2026-10-25 LOG (210 messages, all verified in newton.db):
@@ -109,8 +109,9 @@ Usage:
     SIGTERM -> QUIT, which frees the nick instead of leaving a ghost).
     --once mode was REMOVED 2026-10-26: it caused nick collisions
     (Newton_) and its posts were echoed back as fake inbound. Directed
-    sends go through outbox.jsonl only.
+    sends go through the SQLite outbox only.
 """
+import argparse
 import asyncio
 import json
 import os
@@ -152,6 +153,8 @@ HUMAN_DELAY_MAX_S = 45.0
 # join/quit spam. JOINs sent into a dead socket during settle never
 # reach the channels. 30s is far inside any server's PING timeout.
 JOIN_SETTLE_S = 30.0
+REGISTRATION_TIMEOUT_S = 60
+IRC_READ_LIMIT = 8192 + 512
 # Nick reclaim discipline (2026-10-26 stability hardening). The old
 # loop retried NICK Newton every 3 minutes forever. When the server
 # keeps the nick taken that is silent, but when it keeps PUSHING the
@@ -209,25 +212,47 @@ def is_own_nick(sender):
     A second Newton connection's posts echoed back must NEVER be logged
     as inbound or counted as interactions.
     """
-    if sender == NICK:
-        return True
-    if sender.startswith(NICK) and len(sender) > len(NICK) and \
-            set(sender[len(NICK):]) <= {"_"}:
-        return True
-    return False
+    return sender.lower().rstrip("_") == NICK.lower()
 
 
 def parse_line(raw):
+    """Parse standard IRC lines, including optional IRCv3 message tags."""
+    if raw.startswith("@"):
+        _, _, raw = raw.partition(" ")
+        raw = raw.lstrip(" ")
     prefix = ""
     if raw.startswith(":"):
-        prefix, raw = raw[1:].split(" ", 1)
-    if " :" in raw:
-        raw, trailing = raw.split(" :", 1)
-        params = raw.split()
-    else:
-        trailing, params = "", raw.split()
+        prefix, _, raw = raw[1:].partition(" ")
+    head, _, trailing = raw.partition(" :")
+    params = head.split()
     command = params.pop(0) if params else ""
     return prefix, command.upper(), params, trailing
+
+
+def irc_fold(value, mapping="rfc1459"):
+    if mapping == "ascii":
+        return value.translate(str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                                            "abcdefghijklmnopqrstuvwxyz"))
+    src = "ABCDEFGHIJKLMNOPQRSTUVWXYZ[]\\"
+    dst = "abcdefghijklmnopqrstuvwxyz{}|"
+    if mapping == "rfc1459":
+        src += "^"
+        dst += "~"
+    return value.translate(str.maketrans(src, dst))
+
+
+def valid_channel(channel):
+    return (isinstance(channel, str) and len(channel) > 1
+            and channel[0] in "#&+!"
+            and not any(c.isspace() or c in ",:\x00\x07" for c in channel)
+            and len(channel.encode("utf-8")) <= 200)
+
+
+def clean_privmsg(channel, text):
+    # IRC limits the whole frame to 512 bytes, not 512 characters.
+    max_bytes = 510 - len(f"PRIVMSG {channel} :".encode("utf-8"))
+    single_line = " ".join(text.replace("\x00", "").split()).strip()
+    return single_line.encode("utf-8")[:max_bytes].decode("utf-8", "ignore").rstrip()
 
 
 def nick_of(prefix):
@@ -242,8 +267,12 @@ def load_kicked():
     try:
         with open(KICKED_FILE) as f:
             data = json.load(f)
+        if not isinstance(data, dict) or any(
+                not isinstance(channels, list) or not all(map(valid_channel, channels))
+                for channels in data.values()):
+            raise ValueError("kicked.json must map networks to lists of valid channel names")
         return {k: set(v) for k, v in data.items()}
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
 
 
@@ -286,7 +315,11 @@ class NetworkBot:
         self.cfg = cfg
         self.db = db_conn
         self.nick = NICK
-        self.channels = {}
+        self.channels = {ch: ChannelState(ch) for ch in cfg["channels"]}
+        self.casemap = "rfc1459"
+        self.registered = False
+        self.ready_since = None
+        self.join_failed = set()
         self.writer = None
         self.global_last = 0.0
         self.joined = set()
@@ -301,7 +334,40 @@ class NetworkBot:
         self.last_read_ts = time.monotonic()
 
     def send(self, line):
-        self.writer.write((line + "\r\n").encode("utf-8", "replace"))
+        data = line.encode("utf-8")
+        if len(data) > 510 or any(c in line for c in "\r\n\x00"):
+            raise ValueError("invalid IRC frame")
+        self.writer.write(data + b"\r\n")
+
+    def same_nick(self, nick):
+        return irc_fold(nick, self.casemap) == irc_fold(self.nick, self.casemap)
+
+    def configured_channel(self, channel):
+        if channel in self.channels:
+            return channel
+        folded = irc_fold(channel, self.casemap)
+        return next((ch for ch in self.channels
+                     if irc_fold(ch, self.casemap) == folded), channel)
+
+    def is_blocked(self, channel):
+        return channel in self.kicked or any(
+            self.configured_channel(blocked) == channel for blocked in self.kicked
+        )
+
+    def can_send(self, channel, writer):
+        return (writer is not None and writer is self.writer
+                and not writer.is_closing() and channel in self.joined
+                and not self.is_blocked(channel) and channel not in self.join_failed)
+
+    async def _join_channels(self, writer):
+        await asyncio.sleep(JOIN_SETTLE_S)
+        for ch in self.channels:
+            if writer.is_closing() or writer is not self.writer:
+                return
+            if not self.is_blocked(ch):
+                self.send(f"JOIN {ch}")
+                await asyncio.wait_for(writer.drain(), 5)
+                await asyncio.sleep(0.8)
 
     def _note_nick_fall(self):
         """A fall to a _ nick shortly after a successful reclaim means
@@ -332,13 +398,15 @@ class NetworkBot:
             print(f"[{self.netname}] reclaim refused (nick still taken); "
                   f"next try in {self.reclaim_delay:.0f}s", flush=True)
             return None
+        if len(self.nick) >= len(NICK) + 3:
+            raise ConnectionError("IRC registration exhausted fallback nicks")
         self.nick = self.nick + "_"
         self._note_nick_fall()
         save_nick_state()
         return self.nick
 
     def _on_nick_change(self, old, trailing):
-        if trailing and (old == self.nick or old == NICK):
+        if trailing and self.same_nick(old):
             prev = self.nick
             self.nick = trailing
             if trailing == NICK and prev != NICK:
@@ -377,7 +445,7 @@ class NetworkBot:
         """
         while True:
             await asyncio.sleep(self.reclaim_delay)
-            if self.writer is None or self.nick == NICK:
+            if self.writer is None or not self.registered or self.nick == NICK:
                 if self.nick == NICK and self.reclaim_attempts and \
                         time.time() - self.last_reclaim_success > 3600:
                     self.reclaim_attempts = 0
@@ -403,6 +471,9 @@ class NetworkBot:
                 if not self.reclaim_pending:
                     break
                 await asyncio.sleep(0.05)
+            if self.reclaim_pending:
+                self.reclaim_pending = False
+                self.reclaim_delay = min(self.reclaim_delay * 2, RECLAIM_MAX_S)
 
     async def keepalive_loop(self):
         """Client-side keepalive for silent servers (tilde sends
@@ -427,20 +498,30 @@ class NetworkBot:
                 except Exception:
                     pass
 
-    async def send_privmsg(self, channel, text):
-        """Rate-limited send + log. Only ever called for brain-written
-        outbox messages. Returns True if sent."""
-        now = time.time()
+    async def send_privmsg(self, channel, text, writer, ready, consume):
+        """Return False before an attempt, or consume the entry once.
+
+        IRC provides no delivery ACK. After a write attempts to reach the
+        socket, even a drain failure is ambiguous; never retry automatically.
+        """
         st = self.channels[channel]
-        if now - st.last_newton_msg < MIN_PER_CHANNEL_S:
-            await asyncio.sleep(MIN_PER_CHANNEL_S - (now - st.last_newton_msg))
-        if time.time() - self.global_last < MIN_GLOBAL_S:
-            await asyncio.sleep(MIN_GLOBAL_S - (time.time() - self.global_last))
-        self.send(f"PRIVMSG {channel} :{text}")
+        now = time.monotonic()
+        delay = max(st.last_newton_msg + MIN_PER_CHANNEL_S - now,
+                    self.global_last + MIN_GLOBAL_S - now, 0)
+        if delay:
+            await asyncio.sleep(delay)
+        if not self.can_send(channel, writer) or not ready() or not consume():
+            return False
+        st.last_newton_msg = self.global_last = time.monotonic()
+        try:
+            self.send(f"PRIVMSG {channel} :{text}")
+            await asyncio.wait_for(writer.drain(), 5)
+        except (OSError, asyncio.TimeoutError, RuntimeError):
+            print(f"[{self.netname}] uncertain send to {channel}; not retrying", flush=True)
+            return False
+        if self.can_send(channel, writer):
+            self._touch(channel)
         newton_db.log_message(self.db, self.netname, channel, self.nick, "outbound", text)
-        st.last_newton_msg = time.time()
-        self.global_last = time.time()
-        self._touch(channel)
         return True
 
     def _touch(self, channel):
@@ -472,11 +553,11 @@ class NetworkBot:
         if channel not in self.channels:
             return
         st = self.channels[channel]
+        self._touch(channel)
         _utc, _qc, msg_id = newton_db.log_message(
             self.db, self.netname, channel, sender, "inbound", text)
         st.active_members.add(sender)
         st.last_inbound = time.time()
-        self._touch(channel)
         self._maybe_queue(channel, sender, text, msg_id)
 
     def _maybe_queue(self, channel, sender, text, msg_id):
@@ -494,7 +575,7 @@ class NetworkBot:
         channel — the brain always sees the freshest thread.
         Everything else: listen + log, stay silent.
         """
-        if channel in self.kicked:
+        if self.is_blocked(channel):
             return
         st = self.channels[channel]
         low = text.lower()
@@ -502,14 +583,14 @@ class NetworkBot:
         topic_hit = any(k in low for k in _ALL_KEYWORDS)
         is_q = "?" in text
         thread_active = st.last_newton_msg > 0 and \
-            (time.time() - st.last_newton_msg) <= THREAD_WINDOW_S
+            (time.monotonic() - st.last_newton_msg) <= THREAD_WINDOW_S
         problem_hit = PROBLEM_RE.search(low) is not None
         if mentioned or (topic_hit and (is_q or thread_active)) or \
                 (thread_active and is_q) or problem_hit or topic_hit:
             iid = newton_db.queue_or_merge_interaction(
                 self.db, self.netname, channel, msg_id, sender, text)
             print(f"[{self.netname} {channel}] queued interaction {iid} "
-                  f"(trigger: {sender}: {text[:60]})", flush=True)
+                  f"(trigger message {msg_id})", flush=True)
 
     async def run_forever(self):
         # Reconnect backoff: start 30s, double to a 900s cap, with jitter.
@@ -521,9 +602,11 @@ class NetworkBot:
         backoff = 30
         while True:
             try:
+                self.ready_since = None
                 await self.session()
-                backoff = 30
             except (asyncio.TimeoutError, ConnectionError, OSError) as e:
+                if self.ready_since is not None and time.monotonic() - self.ready_since >= 300:
+                    backoff = 30
                 wait = backoff * random.uniform(0.75, 1.25)
                 print(f"[{self.netname}] reconnect after {e} (backoff {wait:.0f}s)",
                       flush=True)
@@ -531,97 +614,93 @@ class NetworkBot:
                 backoff = min(backoff * 2, 900)
             except asyncio.CancelledError:
                 raise
-            except Exception as e:
-                print(f"[{self.netname}] fatal: {type(e).__name__}: {e}", flush=True)
-                return
 
     async def session(self):
         cfg = self.cfg
         if cfg["tls"]:
             ctx = ssl.create_default_context()
             reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(cfg["host"], cfg["port"], ssl=ctx), 20)
+                asyncio.open_connection(cfg["host"], cfg["port"], ssl=ctx, limit=IRC_READ_LIMIT), 20)
         else:
             reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(cfg["host"], cfg["port"]), 20)
+                asyncio.open_connection(cfg["host"], cfg["port"], limit=IRC_READ_LIMIT), 20)
         self.writer = writer
         self.nick = NICK
+        self.casemap = "rfc1459"
+        self.registered = False
+        self.join_failed.clear()
+        self.joined.clear()
         self.reclaim_pending = False
         self.last_read_ts = time.monotonic()
+        registration_deadline = self.last_read_ts + REGISTRATION_TIMEOUT_S
+        join_task = None
 
-        def send(line):
-            writer.write((line + "\r\n").encode("utf-8", "replace"))
-
-        send(f"NICK {self.nick}")
-        send(f"USER newton 0 * :{REALNAME}")
         try:
+            self.send(f"NICK {self.nick}")
+            self.send(f"USER newton 0 * :{REALNAME}")
+            await asyncio.wait_for(writer.drain(), 5)
             while True:
-                raw = await asyncio.wait_for(reader.readline(), 300)
+                timeout = 300 if self.registered else registration_deadline - time.monotonic()
+                if timeout <= 0:
+                    raise asyncio.TimeoutError("IRC registration timed out")
+                try:
+                    raw = await asyncio.wait_for(reader.readline(), timeout)
+                except ValueError as exc:
+                    raise ConnectionError("oversized IRC line") from exc
                 if not raw:
                     raise ConnectionError("server closed connection")
                 self.last_read_ts = time.monotonic()
-                line = raw.decode("utf-8", "replace").strip()
-                if not line:
-                    continue
+                line = raw.decode("utf-8", "replace").rstrip("\r\n")
                 prefix, cmd, params, trailing = parse_line(line)
                 if cmd == "PING":
-                    send(f"PONG :{trailing}")
+                    token = trailing or (params[0] if params else "")
+                    if token:
+                        try:
+                            self.send(f"PONG :{token}")
+                        except ValueError as exc:
+                            raise ConnectionError("invalid IRC PING") from exc
+                        await asyncio.wait_for(writer.drain(), 5)
                     continue
                 if cmd == "ERROR":
-                    # ERROR is the server's last word before it closes
-                    # the connection (e.g. a K-line, throttle, or
-                    # registration refusal). The old code had no branch
-                    # for it, so it fell through silently and the next
-                    # readline raised "server closed connection" with
-                    # no reason — exactly the Libera flap pattern in
-                    # the log, where 40+ reconnects carry no cause.
-                    # Log (truncated), don't store.
-                    print(f"[{self.netname}] ERROR: {trailing[:200]}",
-                          flush=True)
-                    continue
+                    raise ConnectionError(f"IRC server ERROR: {trailing[:200]}")
                 if cmd == "001":
-                    try:
-                        pass  # +B deliberately NOT set (stealth: no bot flag on WHOIS)
-                    except Exception:
-                        pass
-                    # Settle before JOINing: if this connection is
-                    # doomed to be closed within seconds (the
-                    # Libera/tilde flap pattern), JOINs sent at once
-                    # would spray into every channel and then QUIT —
-                    # visible join/quit spam. JOINs sent into a dead
-                    # socket during settle never reach the channels.
-                    await asyncio.sleep(JOIN_SETTLE_S)
-                    for ch in cfg["channels"]:
-                        if ch in self.kicked:
-                            continue
-                        try:
-                            if writer.is_closing():
-                                break
-                        except Exception:
-                            break
-                        if ch not in self.channels:
-                            self.channels[ch] = ChannelState(ch)
-                        send(f"JOIN {ch}")
-                        await asyncio.sleep(0.8)
+                    if not self.registered:
+                        if params:
+                            self.nick = params[0]
+                        self.registered = True
+                        self.ready_since = time.monotonic()
+                        save_nick_state()
+                        join_task = asyncio.create_task(self._join_channels(writer))
+                        # Wake the reader if a JOIN write fails instead of waiting
+                        # for the full read timeout to notice a broken connection.
+                        join_task.add_done_callback(
+                            lambda task: writer.close()
+                            if not task.cancelled() and task.exception() else None)
+                    continue
+                if cmd == "005":
+                    for field in params[1:]:
+                        if field in {"CASEMAPPING=ascii", "CASEMAPPING=rfc1459",
+                                     "CASEMAPPING=strict-rfc1459"}:
+                            self.casemap = field.split("=", 1)[1]
                     continue
                 if cmd in ("433", "432"):
+                    if self.registered and not self.reclaim_pending:
+                        continue
                     nxt = self._on_nick_in_use()
                     if nxt is not None:
-                        send(f"NICK {nxt}")
+                        self.send(f"NICK {nxt}")
                     continue
                 if cmd == "NICK":
-                    if self._on_nick_change(nick_of(prefix), trailing):
+                    if self._on_nick_change(nick_of(prefix), trailing or (params[0] if params else "")):
                         print(f"[{self.netname}] nick now {self.nick}", flush=True)
                     continue
                 if cmd == "JOIN":
-                    ch = (params[0] if params else trailing).strip()
-                    if nick_of(prefix) == self.nick and ch in self.channels:
+                    ch = self.configured_channel(params[0] if params else trailing)
+                    if self.same_nick(nick_of(prefix)) and ch in self.channels and not self.is_blocked(ch):
+                        self.join_failed.discard(ch)
                         self.joined.add(ch)
                         print(f"[{self.netname}] joined {ch}", flush=True)
-                        self.channels[ch].last_activity = time.time()
-                        if self.channels[ch].conv_id is None:
-                            self.channels[ch].conv_id = newton_db.open_conversation(
-                                self.db, self.netname, ch)
+                        self._touch(ch)
                         # NO JOIN OPENER. Join-time openers are still
                         # banned: openers sprayed on join were the
                         # "random out of context messages" that got
@@ -630,34 +709,35 @@ class NetworkBot:
                         # = False); nothing is ever posted on join.
                     continue
                 if cmd in ("471", "473", "474", "475", "476", "477", "479") and len(params) > 1:
-                    ch = params[1]
+                    ch = self.configured_channel(params[1])
+                    self.join_failed.add(ch)
+                    self.joined.discard(ch)
+                    if cmd == "474" and ch in self.channels:
+                        self._block_channel(ch)
                     newton_db.log_event(self.db, self.netname, ch, f"JOIN_FAIL_{cmd}",
                                         self.nick, trailing)
                     print(f"[{self.netname}] cannot join {ch}: {cmd} {trailing}", flush=True)
                     continue
                 if cmd == "KICK" and len(params) > 1:
-                    ch, victim = params[0], params[1]
+                    ch, victim = self.configured_channel(params[0]), params[1]
                     newton_db.log_event(self.db, self.netname, ch, "KICK", victim, trailing)
-                    if victim == self.nick:
+                    if self.same_nick(victim):
                         print(f"[{self.netname}] KICKED from {ch}: {trailing} — "
                               "not rejoining (persistent).", flush=True)
-                        self.kicked.add(ch)
-                        kicked_all = load_kicked()
-                        kicked_all.setdefault(self.netname, set()).add(ch)
-                        save_kicked(kicked_all)
-                        st = self.channels.get(ch)
-                        if st and st.conv_id is not None:
-                            newton_db.finish_conversation(self.db, st.conv_id)
-                            st.conv_id = None
+                        self._block_channel(ch)
+                        self._leave_channel(ch)
+                    continue
+                if cmd == "PART" and params and self.same_nick(nick_of(prefix)):
+                    self._leave_channel(self.configured_channel(params[0]))
                     continue
                 if cmd == "PRIVMSG":
-                    target = params[0] if params else ""
+                    target = self.configured_channel(params[0]) if params else ""
                     sender = nick_of(prefix)
                     # Echo filter: our own messages (incl. a second Newton
                     # connection's posts, e.g. Newton_) are NEVER inbound.
-                    if sender == self.nick or is_own_nick(sender):
+                    if not sender or self.same_nick(sender) or is_own_nick(sender):
                         continue
-                    if target in self.channels:
+                    if target in self.joined:
                         self._on_inbound(target, sender, trailing)
                     continue
                 if cmd == "NOTICE":
@@ -691,43 +771,45 @@ class NetworkBot:
                               flush=True)
                     continue
         finally:
-            # Clear live-connection state FIRST: the reclaim/keepalive
-            # loops must not send on this dead writer, and a stale
-            # reclaim_pending must not swallow the next session's 433.
-            # The QUIT below uses the closure's local writer, unaffected.
             self.writer = None
+            self.registered = False
             self.reclaim_pending = False
+            joined = tuple(self.joined)
+            self.joined.clear()
+            if join_task:
+                join_task.cancel()
+                await asyncio.gather(join_task, return_exceptions=True)
+            if not writer.is_closing():
+                try:
+                    writer.write(b"QUIT :Newton out\r\n")
+                    await asyncio.wait_for(writer.drain(), 1)
+                except (OSError, asyncio.TimeoutError, RuntimeError):
+                    pass
+            writer.close()
             try:
-                send("QUIT :Newton out")
-            except Exception:
-                pass
-            try:
-                await asyncio.shield(asyncio.sleep(0.5))
-            except Exception:
-                pass
-            try:
-                writer.close()
-                await writer.wait_closed()
-            except Exception:
-                pass
+                await asyncio.wait_for(writer.wait_closed(), 2)
+            except (OSError, asyncio.TimeoutError, RuntimeError):
+                writer.transport.abort()
+            for ch in joined:
+                self._leave_channel(ch)
+
+    def _block_channel(self, channel):
+        self.kicked.add(channel)
+        self.joined.discard(channel)
+        kicked_all = load_kicked()
+        kicked_all.setdefault(self.netname, set()).add(channel)
+        save_kicked(kicked_all)
+
+    def _leave_channel(self, channel):
+        self.joined.discard(channel)
+        state = self.channels.get(channel)
+        if state and state.conv_id is not None:
+            conv_id, state.conv_id = state.conv_id, None
+            newton_db.finish_conversation(self.db, conv_id)
 
 
-OUTBOX_PATH = os.path.join(BASE, "outbox.jsonl")
-OUTBOX_POLL_S = 10
-
-
-def append_outbox(server, channel, text, proactive=False):
-    """Append one brain-written message to outbox.jsonl. The outbox_loop
-    picks it up within ~10s and sends it with a human delay. Proactive
-    entries carry their queue time: an opener is time-sensitive (it
-    was written for a quiet moment), so a stale one is dropped by the
-    outbox loop instead of landing hours late."""
-    entry = {"server": server, "channel": channel, "text": text}
-    if proactive:
-        entry["proactive"] = True
-        entry["queued_utc"] = datetime.now(timezone.utc).isoformat()
-    with open(OUTBOX_PATH, "a") as f:
-        f.write(json.dumps(entry) + "\n")
+OUTBOX_POLL_S = 2
+OUTBOX_TTL_S = 600
 
 
 def _regen_progress():
@@ -936,7 +1018,7 @@ def _pick_proactive_channel(db, bot_by_net, state, now_ts, quebec_hour,
         for ch, enabled in bot.cfg.get("channels", {}).items():
             if not enabled:
                 continue
-            if ch not in bot.joined or ch in bot.kicked:
+            if ch not in bot.joined or bot.is_blocked(ch):
                 continue
             if ch not in bot.channels:
                 continue
@@ -1111,7 +1193,7 @@ async def proactive_tick(db, bot_by_net):
             print(f"[proactive] no fresh opener for {server} {channel} "
                   "(repeat/empty) — skipping this tick", flush=True)
             return "compose-repeat"
-        append_outbox(server, channel, opener, proactive=True)
+        newton_db.enqueue_outbox(db, server, channel, opener, proactive=True)
         state["last_proactive_utc"] = datetime.now(timezone.utc).isoformat()
         state.setdefault("daily", {})
         state["daily"][quebec_date] = \
@@ -1167,17 +1249,20 @@ async def brain_loop(db, bot_by_net):
         if now < backoff_until:
             continue
         try:
-            pending = newton_db.get_pending_interactions(db)
+            pending = newton_db.get_pending_interactions(db, limit=100)
         except Exception as e:
             print(f"[brain] queue read failed: {e}", flush=True)
             continue
-        for inter in pending[:5]:
+        processed = 0
+        for inter in pending:
+            if processed >= 5:
+                break
             iid = inter["id"]
             server, channel = inter["server"], inter["channel"]
             bot = bot_by_net.get(server)
             if bot is None:
                 continue  # network task not up yet; retry next tick
-            if channel in bot.kicked:
+            if bot.is_blocked(channel):
                 newton_db.mark_interaction(db, iid, "skipped",
                                            skip_reason="channel kicked, bot not present")
                 newton_db.write_interaction_note(
@@ -1189,17 +1274,12 @@ async def brain_loop(db, bot_by_net):
                     trigger_sender=inter["trigger_sender"],
                     engagement=0, detection_risk=0, reply_quality=None,
                     heat=0, repeated=0, source="brain")
-                _regen_progress()
+                await asyncio.to_thread(_regen_progress)
                 continue
+            if channel in bot.channels and channel not in bot.joined:
+                continue
+            processed += 1
             if channel not in bot.channels:
-                if not bot.channels:
-                    # Connection not settled yet (channels populate at
-                    # JOIN after the settle delay): defer, don't drop.
-                    # Permanently skipping here lost a live thread
-                    # during a reconnect window. No LLM call spent.
-                    print(f"[brain] deferring {iid} ({server} {channel}): "
-                          f"bot channels not populated yet", flush=True)
-                    continue
                 # Not a channel the bot joins (e.g. a synthetic test
                 # entry): close it as skipped, don't spin on it.
                 newton_db.mark_interaction(db, iid, "skipped",
@@ -1212,7 +1292,7 @@ async def brain_loop(db, bot_by_net):
                     trigger_sender=inter["trigger_sender"],
                     engagement=0, detection_risk=0, reply_quality=None,
                     heat=0, repeated=0, source="brain")
-                _regen_progress()
+                await asyncio.to_thread(_regen_progress)
                 continue
             # Phase 2 avoidance (top constraint): channel cooldowns and
             # warning back-off. A channel in cooldown after a warning
@@ -1234,7 +1314,7 @@ async def brain_loop(db, bot_by_net):
                     trigger_sender=inter["trigger_sender"],
                     engagement=0, detection_risk=0, reply_quality=None,
                     heat=0, repeated=0, source="brain")
-                _regen_progress()
+                await asyncio.to_thread(_regen_progress)
                 continue
             if any(p.search(inter["trigger_text"] or "")
                    for p in WARNING_PATTERNS):
@@ -1250,7 +1330,7 @@ async def brain_loop(db, bot_by_net):
                     trigger_sender=inter["trigger_sender"],
                     engagement=0, detection_risk=0, reply_quality=None,
                     heat=0, repeated=0, source="brain")
-                _regen_progress()
+                await asyncio.to_thread(_regen_progress)
                 continue
             # Spend guardrails, mapped to the brain module's real API.
             # (2026-10-26 fix: the old loop called load_key /
@@ -1259,7 +1339,7 @@ async def brain_loop(db, bot_by_net):
             # this task on its first guarded tick.)
             if os.environ.get("NEWTON_BRAIN_MOCK") != "1":
                 try:
-                    newton_brain.fetch_surrogate()
+                    await asyncio.to_thread(newton_brain.fetch_surrogate)
                 except Exception as e:
                     if now - last_no_key_log >= 3600:
                         print("[brain] no OpenRouter credential yet "
@@ -1267,14 +1347,14 @@ async def brain_loop(db, bot_by_net):
                               "interactions pending", flush=True)
                         last_no_key_log = now
                     break
-                if newton_brain.interactions_today() >= newton_brain.DAILY_INTERACTION_CAP:
+                if await asyncio.to_thread(newton_brain.interactions_today) >= newton_brain.DAILY_INTERACTION_CAP:
                     if now - last_cap_log >= 3600:
                         print("[brain] daily interaction cap reached — "
                               "leaving interactions pending until "
                               "tomorrow", flush=True)
                         last_cap_log = now
                     break
-                if newton_brain.cumulative_spend() >= newton_brain.CUMULATIVE_SPEND_CAP_USD:
+                if await asyncio.to_thread(newton_brain.cumulative_spend) >= newton_brain.CUMULATIVE_SPEND_CAP_USD:
                     if now - last_spend_log >= 3600:
                         print("[brain] cumulative spend cap reached — "
                               "leaving interactions pending", flush=True)
@@ -1289,23 +1369,15 @@ async def brain_loop(db, bot_by_net):
                 if "privacy" in str(e):
                     print(f"[brain] privacy guard tripped on {iid} — "
                           "skipping without sending a prompt", flush=True)
-                    newton_db.mark_interaction(db, iid, "skipped",
-                                               skip_reason="privacy guard")
-                    newton_db.write_interaction_note(
-                        db, server, channel, "skipped",
-                        "Skipped by the privacy guard: the thread context "
-                        "tripped the owner-identity denylist, so no prompt "
-                        "was sent. No reply, no leak, by design.",
-                        interaction_id=iid,
-                        trigger_msg_id=inter["trigger_msg_id"],
-                        trigger_sender=inter["trigger_sender"],
-                        engagement=0, detection_risk=0, reply_quality=None,
-                        heat=0, repeated=0, source="brain")
-                    _regen_progress()
+                    newton_db.finalize_interaction(
+                        db, inter, "Skipped by the privacy guard; no reply was queued.",
+                        skip_reason="privacy guard", engagement=0, heat=0,
+                    )
+                    await asyncio.to_thread(_regen_progress)
                     continue
                 failures[iid] = failures.get(iid, 0) + 1
                 print(f"[brain] decision failed for {iid} "
-                      f"(attempt {failures[iid]}): {e}", flush=True)
+                      f"(attempt {failures[iid]}): {type(e).__name__}", flush=True)
             except Exception as e:
                 msg = str(e).lower()
                 if ("surrogate" in msg or "credential" in msg
@@ -1314,13 +1386,13 @@ async def brain_loop(db, bot_by_net):
                     # without burning one of the 3 strikes, and stop
                     # this tick — the next tick retries after backoff.
                     print(f"[brain] credential/auth failure for {iid}: "
-                          f"{e} — leaving pending", flush=True)
+                          f"{type(e).__name__} — leaving pending", flush=True)
                     backoff_until = time.time() + backoff_s
                     backoff_s = min(backoff_s * 2, 600)
                     break
                 failures[iid] = failures.get(iid, 0) + 1
                 print(f"[brain] API call failed for {iid} "
-                      f"(attempt {failures[iid]}): {e}", flush=True)
+                      f"(attempt {failures[iid]}): {type(e).__name__}", flush=True)
                 backoff_until = time.time() + backoff_s
                 backoff_s = min(backoff_s * 2, 600)
             else:
@@ -1355,146 +1427,97 @@ async def brain_loop(db, bot_by_net):
                           f"cost ${result.get('cost_usd', 0):.4f}, "
                           f"{result.get('llm_calls', 0)} calls)",
                           flush=True)
-                _regen_progress()
+                await asyncio.to_thread(_regen_progress)
                 continue
             # Failure path: give up after 3 attempts on one interaction.
             if failures.get(iid, 0) >= 3:
-                newton_db.mark_interaction(db, iid, "skipped",
-                                           skip_reason="brain failed 3x")
-                newton_db.write_interaction_note(
-                    db, server, channel, "skipped",
-                    "Skipped after 3 failed brain attempts: the model call "
-                    "kept failing or returning unusable output. Closing "
-                    "the interaction beats burning more calls on it; a "
-                    "human should check the bot log if this recurs.",
-                    interaction_id=iid, trigger_msg_id=inter["trigger_msg_id"],
-                    trigger_sender=inter["trigger_sender"],
-                    engagement=0, detection_risk=0, reply_quality=None,
-                    heat=0, repeated=0, source="brain")
+                newton_db.finalize_interaction(
+                    db, inter, "Skipped after three failed model attempts.",
+                    skip_reason="brain failed 3x", engagement=0, heat=0,
+                )
                 failures.pop(iid, None)
-                _regen_progress()
+                await asyncio.to_thread(_regen_progress)
+            if time.time() < backoff_until:
+                break
 
 
-async def outbox_loop(bot_by_net):
-    """Send brain-written queued messages AS Newton.
+async def outbox_tick(bot):
+    """Drain ready work for one network; leave disconnected work on disk."""
+    for oid, channel, text, proactive, queued_at in newton_db.ready_outbox(
+            bot.db, bot.netname, time.time() - OUTBOX_TTL_S):
+        writer = bot.writer
+        if (not valid_channel(channel) or channel not in bot.channels
+                or bot.is_blocked(channel) or channel in bot.join_failed
+                or (proactive and time.time() - queued_at > PROACTIVE_STALE_S)):
+            newton_db.consume_outbox(bot.db, oid)
+            continue
+        if not bot.can_send(channel, writer):
+            continue
+        text = clean_privmsg(channel, text)
+        if not text:
+            newton_db.consume_outbox(bot.db, oid)
+            continue
 
-    The brain worker appends {"server","channel","text"} lines to
-    outbox.jsonl (see send_outbox.py). Entries are picked up within
-    ~10s and sent through the persistent bot's own connection
-    (rate-limited, logged as outbound). Human delivery: each send waits
-    a random 8-45s first — the old same-second replies (20 of 74
-    outbound) were one of the clearest bot tells. Duplicate guard: a
-    line identical to one of Newton's last 20 in that channel is
-    skipped, so even a brain slip can never repeat history.
-    Sends that fail transiently (bot reconnecting) are requeued; entries
-    for unjoined/kicked channels are skipped with a log line.
-    """
+        def fresh():
+            deadline = PROACTIVE_STALE_S if proactive else OUTBOX_TTL_S
+            return time.time() < queued_at + deadline
+
+        def consume():
+            # Do not churn a queued row during a disconnect; the caller
+            # checks the same writer immediately before this transaction.
+            if (_load_cooldowns().get(bot.netname, {}).get(channel, 0) > time.time()
+                    or text in newton_db.get_recent_outbound(bot.db, bot.netname, channel)):
+                newton_db.consume_outbox(bot.db, oid)
+                return False
+            return newton_db.consume_outbox(bot.db, oid)
+
+        await asyncio.sleep(random.uniform(HUMAN_DELAY_MIN_S, HUMAN_DELAY_MAX_S))
+        sent = await bot.send_privmsg(channel, text, writer, fresh, consume)
+        if sent and proactive:
+            # Logging here represents a local write attempt, not a server ACK.
+            newton_db.record_proactive_post(bot.db, bot.netname, channel, text)
+
+
+async def outbox_loop(bot):
     while True:
         await asyncio.sleep(OUTBOX_POLL_S)
-        if not os.path.exists(OUTBOX_PATH):
-            continue
-        try:
-            os.rename(OUTBOX_PATH, OUTBOX_PATH + ".sending")
-        except OSError:
-            continue
-        try:
-            with open(OUTBOX_PATH + ".sending") as f:
-                lines = [l.strip() for l in f if l.strip()]
-        except OSError:
-            lines = []
-        failed = []
-        for line in lines:
-            try:
-                entry = json.loads(line)
-            except ValueError:
-                print(f"[outbox] bad line skipped: {line[:80]}", flush=True)
-                continue
-            bot = bot_by_net.get(entry.get("server"))
-            ch = entry.get("channel")
-            text = entry.get("text")
-            if bot is None or not ch or not text:
-                print(f"[outbox] bad entry skipped: {line[:80]}", flush=True)
-                continue
-            # Stale proactive opener: it was written for a quiet
-            # moment that has passed (e.g. queued during a network
-            # outage and requeued). Drop it, never deliver it late —
-            # and never record it: it was never sent.
-            if entry.get("proactive") and entry.get("queued_utc"):
-                age = None
-                try:
-                    queued = datetime.fromisoformat(
-                        entry["queued_utc"].replace("Z", "+00:00"))
-                    if queued.tzinfo is None:
-                        queued = queued.replace(tzinfo=timezone.utc)
-                    age = (datetime.now(timezone.utc) - queued) \
-                        .total_seconds()
-                except ValueError:
-                    age = None
-                if age is not None and age > PROACTIVE_STALE_S:
-                    print(f"[outbox] stale proactive opener dropped "
-                          f"({age:.0f}s old): {entry['server']} {ch}",
-                          flush=True)
-                    continue
-            if ch not in bot.channels or ch in bot.kicked:
-                print(f"[outbox] not joined/kicked, skipped: "
-                      f"{entry['server']} {ch}", flush=True)
-                continue
-            # Duplicate guard: never re-send a line Newton already said
-            # in this channel (last 20 outbound).
-            try:
-                recent = newton_db.get_recent_outbound(bot.db, bot.netname, ch, 20)
-            except Exception:
-                recent = []
-            if text in recent:
-                print(f"[outbox] duplicate of recent line, skipped: "
-                      f"{entry['server']} {ch}", flush=True)
-                continue
-            # Human delay: never same-second, never machine-regular.
-            delay = random.uniform(HUMAN_DELAY_MIN_S, HUMAN_DELAY_MAX_S)
-            await asyncio.sleep(delay)
-            try:
-                await bot.send_privmsg(ch, text)
-            except Exception as e:
-                print(f"[outbox] send failed, requeued: {e}", flush=True)
-                failed.append(line)
-                continue
-            # Delivery confirmed: record a proactive opener for
-            # outcome scoring. A record failure must never break
-            # sending — the message itself is already logged.
-            if entry.get("proactive"):
-                try:
-                    newton_db.record_proactive_post(
-                        bot.db, entry["server"], ch, text)
-                except Exception as e:
-                    print(f"[outbox] proactive record failed: {e}",
-                          flush=True)
-        if failed:
-            with open(OUTBOX_PATH, "a") as f:
-                for line in failed:
-                    f.write(line + "\n")
-        try:
-            os.remove(OUTBOX_PATH + ".sending")
-        except OSError:
-            pass
+        await outbox_tick(bot)
+
+
+def load_config(path):
+    with open(path, encoding="utf-8") as stream:
+        config = json.load(stream)
+    servers = config.get("servers") if isinstance(config, dict) else None
+    if not isinstance(servers, dict) or not servers:
+        raise ValueError("servers must be a non-empty object")
+    for name, cfg in servers.items():
+        def invalid(reason):
+            raise ValueError(f"server {name!r}: {reason}")
+        if not isinstance(cfg, dict) or not isinstance(cfg.get("host"), str) or not cfg["host"].strip():
+            invalid("host must be a non-empty string")
+        if type(cfg.get("port")) is not int or not 1 <= cfg["port"] <= 65535:
+            invalid("port must be an integer between 1 and 65535")
+        if type(cfg.get("tls")) is not bool:
+            invalid("tls must be true or false")
+        channels = cfg.get("channels")
+        if not isinstance(channels, (dict, list)) or not all(map(valid_channel, channels)):
+            invalid("channels must be a list or object of valid channel names")
+    return config
 
 
 async def amain():
-    args = sys.argv[1:]
-    if "--once" in args:
-        print("ERROR: --once mode was removed 2026-10-26. It caused nick "
-              "collisions (Newton_) and its posts echoed back as fake "
-              "inbound. Use the persistent bot + outbox.jsonl.", flush=True)
-        sys.exit(2)
-    cfg_path = os.path.join(BASE, "config.json")
-    if "--config" in args:
-        cfg_path = args[args.index("--config") + 1]
-    with open(cfg_path) as f:
-        config = json.load(f)
-    db = newton_db.connect(DB_PATH)
-    kicked = load_kicked()
-    bots = []
-    for netname, cfg in config["servers"].items():
-        bots.append(NetworkBot(netname, cfg, db, kicked))
+    parser = argparse.ArgumentParser(description="Newton IRC bot")
+    parser.add_argument("--config", default=os.path.join(BASE, "config.json"))
+    parser.add_argument("--check-config", action="store_true",
+                        help="validate without connecting or writing runtime state")
+    args = parser.parse_args()
+    try:
+        config = load_config(args.config)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    if args.check_config:
+        print(f"Valid configuration: {len(config['servers'])} network(s)")
+        return
     # Single-instance lock: the pid-file guard has a TOCTOU race (two
     # starters both seeing no live pid), and two live bots mean a nick
     # collision (Newton_) plus echoed posts. Held for the whole process
@@ -1508,6 +1531,14 @@ async def amain():
             print("ERROR: another Newton bot holds the lock; not starting.",
                   flush=True)
             sys.exit(1)
+    kicked = load_kicked()
+    db = newton_db.connect(DB_PATH)
+    bots = [NetworkBot(netname, cfg, db, kicked)
+            for netname, cfg in config["servers"].items()]
+    for name in ("outbox.jsonl", "outbox.jsonl.sending"):
+        if os.path.isfile(os.path.join(BASE, name)):
+            print(f"[outbox] legacy {name} left untouched; review before requeueing.",
+                  flush=True)
     with open(PID_FILE, "w") as f:
         f.write(str(os.getpid()))
     # Graceful shutdown: SIGTERM/SIGINT set the stop event; cancelling
@@ -1525,7 +1556,7 @@ async def amain():
     _REGISTRY.update(bot_by_net)
     save_nick_state(bot_by_net)
     tasks = [asyncio.create_task(b.run_forever()) for b in bots]
-    tasks.append(asyncio.create_task(outbox_loop(bot_by_net)))
+    tasks += [asyncio.create_task(outbox_loop(b)) for b in bots]
     tasks += [asyncio.create_task(b.reclaim_loop()) for b in bots]
     tasks += [asyncio.create_task(b.keepalive_loop()) for b in bots]
     # The brain: OpenRouter decisions for queued interactions. Until an
@@ -1535,12 +1566,21 @@ async def amain():
     # most, only to quiet channels, under strict caps (see
     # proactive_loop). First tick waits a full interval after startup.
     tasks.append(asyncio.create_task(proactive_loop(db, bot_by_net)))
+    stop_task = asyncio.create_task(stop.wait())
     try:
-        await stop.wait()
+        done, _ = await asyncio.wait([stop_task, *tasks],
+                                     return_when=asyncio.FIRST_COMPLETED)
+        workers = done - {stop_task}
+        if workers:
+            for task in workers:
+                task.result()  # Surface unexpected failures to the service manager.
+            raise RuntimeError("Newton worker exited unexpectedly")
     finally:
+        stop_task.cancel()
         for t in tasks:
             t.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(stop_task, *tasks, return_exceptions=True)
+        db.close()
         # Remove the pid file only if it still names us: an overlapping
         # new instance must never lose its pid file to our shutdown.
         try:
@@ -1549,6 +1589,8 @@ async def amain():
                     os.remove(PID_FILE)
         except OSError:
             pass
+        if _lock_f is not None:
+            _lock_f.close()
 
 
 if __name__ == "__main__":

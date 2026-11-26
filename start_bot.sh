@@ -1,9 +1,18 @@
 #!/bin/bash
-# Start Newton IRC bot if not already running (PID-file guarded).
-cd /home/hatch/workspace/newton-irc
-if [ -f newton_bot.pid ] && kill -0 "$(cat newton_bot.pid)" 2>/dev/null; then
-  echo "already running pid $(cat newton_bot.pid)"
-  exit 0
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+if [[ -f newton_bot.pid ]]; then
+  read -r pid < newton_bot.pid || true
+  if [[ ${pid:-} =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null; then
+    echo "PID file points to running process $pid; use stop_bot.sh or inspect the PID."
+    exit 0
+  fi
 fi
-nohup python3 newton_bot.py > newton_bot.log 2>&1 &
-echo "started pid $!"
+if [[ -x ./venv/bin/python ]]; then
+  python=./venv/bin/python
+else
+  python=python3
+fi
+"$python" newton_bot.py --check-config "$@"
+nohup "$python" newton_bot.py "$@" >> newton_bot.log 2>&1 &
+echo "Launch requested (PID $!); check newton_bot.log for readiness."

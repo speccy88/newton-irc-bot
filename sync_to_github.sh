@@ -49,9 +49,10 @@ echo "$STAGED" >> "$LOG"
 # Forbidden paths: runtime state, live config, surveys, secrets, logs.
 forbidden_path() {
     case "$1" in
-        newton.db|*.sqlite|*.sqlite3|*.db|*.log|*.pid|outbox*.jsonl|\
-        brain_calls.jsonl|brain_searches.jsonl|brain_prompts.jsonl|\
-        drive_backup.json|day_one_watch.json|kicked.json|nick_state.json|\
+        newton.db|*.sqlite|*.sqlite3|*.db|*.db-wal|*.db-shm|*.log|*.pid|newton_bot.lock|outbox*.jsonl*|\
+        brain_calls.jsonl|brain_searches.jsonl|brain_prompts.jsonl|brain_proactive.jsonl|\
+        drive_backup.json|day_one_watch.json|kicked.json|nick_state.json|cooldowns.json|\
+        proactive_state.json|soul/LESSONS.md|\
         daily_report_latest.txt|PROGRESS.md|config.json|survey*.md|\
         survey*.json|survey*.py|*.bak|*.env|.env|operator_denylist.txt|\
         *.key|*.pem|venv/*|__pycache__/*|sync.log)

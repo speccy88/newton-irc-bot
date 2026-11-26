@@ -8,8 +8,8 @@ Run daily at 09:00 America/Toronto (cron). Does three things:
   2. Regenerates PROGRESS.md (progress.py) and embeds its trend summary
      (detection risk, reply quality, engagement, repeat rate, kicks/bans)
      in the report, so the operator sees progress trends every morning.
-  3. Backs up newton.db to Google Drive, REUSING THE SAME FILE every day:
-     first run uploads to the Charlie Drive MEM folder and records the file
+  3. With --drive-backup, backs up a consistent database snapshot:
+     the first run uploads to the configured Drive folder and records the file
      ID in drive_backup.json; later runs overwrite that same file with
      `drive files update --params '{"fileId":"<id>"}' --upload <path>`.
      Never creates duplicates.
@@ -17,11 +17,14 @@ Run daily at 09:00 America/Toronto (cron). Does three things:
 Stale conversations (no activity for 30+ min) are finalized (scored) before
 the summary is built, so the report includes their chaos ratings.
 """
+import argparse
 import json
 import os
 import sqlite3
 import subprocess
 import sys
+import tempfile
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -30,7 +33,6 @@ import newton_db
 BASE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE, "newton.db")
 STATE_PATH = os.path.join(BASE, "drive_backup.json")
-MEM_FOLDER_ID = "1ZdiA2Y1rv8Q-jhUmTrdFfx66ru49sg5w"
 BACKUP_NAME = "newton-irc-log.sqlite"
 
 
@@ -100,8 +102,21 @@ def build_report(conn):
     return "\n".join(lines)
 
 
-def drive_backup():
-    """Upload newton.db to Drive, reusing the same file. Returns (file_id, url)."""
+def drive_backup(folder_id):
+    """Upload a consistent SQLite snapshot, including committed WAL data."""
+    with tempfile.TemporaryDirectory(prefix="newton-backup-") as scratch:
+        snapshot = os.path.join(scratch, "newton.db")
+        sqlite_snapshot(DB_PATH, snapshot)
+        return _upload_snapshot(snapshot, folder_id)
+
+
+def sqlite_snapshot(source, destination):
+    with closing(sqlite3.connect(source)) as src, closing(sqlite3.connect(destination)) as dst:
+        src.backup(dst)
+
+
+def _upload_snapshot(snapshot, folder_id):
+    """Upload the snapshot to Drive, reusing the same remote file."""
     state = {}
     if os.path.exists(STATE_PATH):
         with open(STATE_PATH) as f:
@@ -111,7 +126,7 @@ def drive_backup():
         res = subprocess.run(
             ["hatch_gws_cli", "drive", "files", "update",
              "--params", json.dumps({"fileId": file_id}),
-             "--upload", "./newton.db"],
+             "--upload", snapshot],
             cwd=BASE, capture_output=True, text=True, timeout=180)
         if res.returncode != 0:
             raise RuntimeError(f"Drive update failed: {res.stderr.strip()[:500]}")
@@ -119,8 +134,8 @@ def drive_backup():
         fid = out.get("id", file_id)
     else:
         res = subprocess.run(
-            ["hatch_gws_cli", "drive", "+upload", "./newton.db",
-             "--parent", MEM_FOLDER_ID, "--name", BACKUP_NAME],
+            ["hatch_gws_cli", "drive", "+upload", snapshot,
+             "--parent", folder_id, "--name", BACKUP_NAME],
             cwd=BASE, capture_output=True, text=True, timeout=180)
         if res.returncode != 0:
             raise RuntimeError(f"Drive upload failed: {res.stderr.strip()[:500]}")
@@ -152,17 +167,25 @@ def progress_trend():
 
 
 def main():
-    conn = newton_db.connect(DB_PATH)
-    n_closed = finalize_stale(conn)
-    report = build_report(conn)
+    parser = argparse.ArgumentParser(description="Generate the local Newton report")
+    parser.add_argument("--drive-backup", action="store_true", help="also upload a database snapshot")
+    args = parser.parse_args()
+    folder_id = os.environ.get("NEWTON_DRIVE_FOLDER")
+    if args.drive_backup and not folder_id:
+        parser.error("--drive-backup requires NEWTON_DRIVE_FOLDER")
+    with closing(newton_db.connect(DB_PATH)) as conn:
+        n_closed = finalize_stale(conn)
+        report = build_report(conn)
     report += "\n\nPROGRESS TREND (from scored interactions)\n" + progress_trend()
     report_path = os.path.join(BASE, "daily_report_latest.txt")
     with open(report_path, "w") as f:
         f.write(report + "\n")
     print(report)
     print(f"\n[stale conversations finalized: {n_closed}]")
+    if not args.drive_backup:
+        return
     try:
-        fid, url = drive_backup()
+        fid, url = drive_backup(folder_id)
         print(f"[Drive backup OK] file_id={fid}")
         print(f"[Drive backup link] {url}")
     except Exception as e:

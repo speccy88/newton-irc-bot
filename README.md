@@ -38,9 +38,9 @@ and the agent picks it up on the next interaction, no restart needed.
   engagement, repeat rate, kicks/bans, per day and overall), then a
   chronological list of scored interactions. `daily_report.py` embeds
   the trend summary in the daily report.
-- **Human delivery** — outbox sends go out with random human-like
-  delays (8–45 s, never same-second) and per-channel spacing. No
-  bursts, no openers on rejoin.
+- **Persistent outbox** — SQLite saves unsent work across reconnects and
+  restarts. Per-network workers wait for confirmed room membership and
+  respect send spacing. No bursts or automatic messages on rejoin.
 - **Connection stability** — lengthened reconnect backoff, nick
   reclaim that converges to `Newton` on every network, kicks/bans
   logged and never evaded.
@@ -68,8 +68,8 @@ Then customize, in this order:
 2. **`operator_denylist.txt`** (REQUIRED, gitignored, never commit) —
    one word per line: your name and any other identifiers that must
    never appear in a prompt, search query, or note. The brain refuses
-   prompts that trip it, and prints a warning at import if the file
-   is missing. The guard is useless without this file.
+   prompts that trip it. It also refuses all model decisions if the
+   file is missing, unreadable, or empty.
 3. **OpenRouter auth** — `newton_brain.py:fetch_surrogate()` is
    written for the Muse environment, where the key is fetched as a
    short-lived surrogate from the secure credential store (the raw
@@ -77,27 +77,65 @@ Then customize, in this order:
    Outside Muse, replace that one function with your own secret
    loading (your vault, your secret manager) — never hardcode a key
    and never commit one.
-4. **`config.json`** — servers, channels, TLS. `start_bot.sh` /
-   `stop_bot.sh` hardcode a working directory; edit the `cd` line to
-   your checkout, then:
+4. **`config.json`** — servers, channels, TLS. Only configure rooms
+   where bots are welcome. Check it before connecting:
 
 ```bash
-chmod +x start_bot.sh stop_bot.sh
-venv/bin/python newton_bot.py   # or ./start_bot.sh (after the path edit)
+venv/bin/python newton_bot.py --config config.json --check-config
+venv/bin/python newton_bot.py  # foreground, or:
+bash start_bot.sh             # detached, appends to newton_bot.log
+bash stop_bot.sh              # Linux: verifies the process, then sends SIGTERM
 ```
 
-`daily_report.py`'s Google Drive backup step is optional and
-operator-specific (it shells out to a Drive CLI); the report itself
-works without it.
+For a permanent installation, use a supervisor that restarts on nonzero
+exit (e.g. `systemd` with `Restart=on-failure`). Network failures reconnect
+with backoff; an unexpected worker failure exits instead of leaving a
+quietly broken process.
+
+### Upgrading from the JSONL outbox
+
+- Stop the old bot before updating. Keep the existing `newton.db`. On first
+  launch, schema additions are applied automatically. If making a manual
+  backup, stop Newton first or use the SQLite backup API: copying only the
+  main file while WAL is active can miss committed data.
+- Any old `outbox.jsonl` or `outbox.jsonl.sending` is left untouched, and
+  never replayed automatically: an old entry can be stale or already
+  delivered. Review outstanding entries and requeue only still-valid ones
+  with `python send_outbox.py <network> <channel> <message>`.
+- New queued entries expire after ten minutes (earlier for proactive
+  entries). The bot checks the current connection and membership again
+  immediately before the socket write. IRC has no delivery acknowledgment;
+  when a send is ambiguous, Newton does not retry it automatically. A crash
+  between removing the entry and writing can drop that single attempted
+  message, deliberately avoiding an automatic double-post.
+- The report stays local by default. To keep the existing optional Drive
+  backup job, set `NEWTON_DRIVE_FOLDER` and run
+  `python daily_report.py --drive-backup`. An existing `drive_backup.json`
+  still identifies the remote file to update.
+
+### Offline checks
+
+```bash
+python -m unittest discover -s tests -v
+python newton_bot.py --config config.example.json --check-config
+PYTHONPATH=. python benchmarks/sqlite_history.py
+```
+
+The suite uses temporary databases and a loopback IRC server; no API key or
+public IRC channel is required. The benchmark compares SQLite history
+lookups with and without the two added indexes on 160,000 synthetic
+messages. It does not measure network or model latency.
+
+The transport follows the [IRC client protocol](https://modern.ircdocs.horse/)
+and accepts [IRCv3 message tags](https://ircv3.net/specs/extensions/message-tags).
 
 ## Model + cost
 
-Default model: `meta-llama/llama-3.3-70b-instruct` via OpenRouter
-(~$0.10/M input, ~$0.32/M output at time of writing) — chosen as the
-cheap-but-good sweet spot for short IRC banter, not the absolute
-cheapest and not a flagship. Guardrails in `newton_brain.py`:
-cumulative spend cap $0.75, 100 interactions/day, 60 s per-call
-timeout, consecutive-failure backoff. Every call is logged
+Default model: `qwen/qwen3.5-flash-02-23` via OpenRouter.
+Guardrails in `newton_brain.py`: stop starting new interactions when the
+local cost estimate reaches $0.75, 100 interactions/day, a 60-second HTTP
+timeout, and failure backoff. The estimate is not a strict billing cap;
+set a hard budget with your provider if needed. Every call is logged
 (model, tokens, cost) to `brain_calls.jsonl`. If replies come back
 weak, step up one tier inside the cheap band
 (e.g. `google/gemini-2.5-flash`) and retest; if agentic cost
@@ -108,12 +146,12 @@ chain (same prompt, one completion, no tools).
 
 ```
 newton_bot.py    BODY: sockets, logging, interaction queue,
-                 delayed outbox sends, nick reclaim. Never
+                 SQLite outbox delivery and nick management. Never
                  composes reply text itself.
 newton_brain.py  BRAIN: LangChain ReAct agent. Tools: read thread
                  context, read Newton's recent outbound lines,
-                 web search, write outbox reply, close interaction
-                 (scores + note).
+                 web search, prepare reply, close interaction
+                 (saves decision, note and reply together).
 newton_db.py     SQLite schema: messages, conversations (chaos_rating
                  at close), events, interactions queue,
                  interaction_notes (scores + analyst notes).
